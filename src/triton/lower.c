@@ -24,6 +24,7 @@
  * f32. Use-site type inference comes later. */
 
 #include "triton.h"
+#include "backend.h"
 
 #include <string.h>
 #include <stdio.h>
@@ -205,6 +206,9 @@ static double l_parse_float(const char *s, uint32_t len)
  * kernels are shallow trees. */
 
 static uint32_t l_expr(tn_lower_t *L, uint32_t node_idx);
+
+static int l_tile_is_float(tn_lower_t *L, uint32_t node);
+static uint32_t l_const_i32(tn_lower_t *L, int v);
 
 /* Refuse to lower expressions whose inferred shape is rank-2 or higher.
  * The shape annotation comes from sema; matrix-instruction codegen
@@ -645,6 +649,57 @@ static uint32_t l_tanh(tn_lower_t *L, uint32_t call_idx)
     return r;
 }
 
+/* The fill value of tl.full(shape, value, ...): the 2nd positional arg,
+ * evaluated once and converted to the element type et. */
+
+static uint32_t l_fill_val(tn_lower_t *L, uint32_t call, uint32_t et)
+{
+    uint32_t nk = l_nkids(&L->parser->nodes[call]);
+    uint32_t vn = 0; int npos = 0;
+    for (uint32_t i = 1; i < nk; i++) {
+        uint32_t k = l_kid(L, call, i);
+        if (L->parser->nodes[k].kind == TN_NK_KEYWORD) continue;
+        if (++npos == 2) { vn = k; break; }
+    }
+    if (!vn) {
+        l_err(L, 95, l_tok(L, call), "tl.full needs a positional fill value");
+        return BIR_VAL_NONE;
+    }
+    uint32_t v = l_expr(L, vn);
+    if (v == BIR_VAL_NONE) return BIR_VAL_NONE;
+    uint32_t z = l_cast(L, v, et);
+    if (z == BIR_VAL_NONE)
+        l_err(L, 95, l_tok(L, call),
+              "tl.full fill value does not match the tile dtype");
+    return z;
+}
+
+/* tl.zeros and tl.full take the shape as a tuple and the dtype as dtype=;
+ * sema reads nothing else, so any other spelling would lower as an int32
+ * without a word. Refuse it instead. */
+static int l_fill_args(tn_lower_t *L, uint32_t call, int id)
+{
+    uint32_t nk = l_nkids(&L->parser->nodes[call]);
+    uint32_t want = (id == TN_TLI_FULL) ? 2u : 1u;
+    uint32_t npos = 0;
+    for (uint32_t i = 1; i < nk; i++) {
+        uint32_t k = l_kid(L, call, i);
+        if (L->parser->nodes[k].kind == TN_NK_KEYWORD) continue;
+        if (npos == 0 && L->parser->nodes[k].kind != TN_NK_TUPLE) {
+            l_err(L, 95, l_tok(L, call),
+                  "tl.zeros/tl.full shape must be a tuple");
+            return -1;
+        }
+        npos++;
+    }
+    if (npos > want) {
+        l_err(L, 95, l_tok(L, call),
+              "tl.zeros/tl.full dtype must be passed as dtype=");
+        return -1;
+    }
+    return 0;
+}
+
 /* Lower a Call where the callee is an Attr that sema resolved to a
  * tl.* intrinsic. Scalar math lands here; rank-2 tile calls take the
  * materialised tile path below. */
@@ -846,6 +901,20 @@ static uint32_t l_intrinsic_call(tn_lower_t *L, uint32_t call_idx,
     case TN_TLI_MAXIMUM: return l_math2(L, call_idx, BIR_FMAX);
     case TN_TLI_MINIMUM: return l_math2(L, call_idx, BIR_FMIN);
     case TN_TLI_FDIV:    return l_math2(L, call_idx, BIR_FDIV);
+    case TN_TLI_ZEROS:
+    case TN_TLI_ZEROS_LIKE:
+    case TN_TLI_FULL: {
+        /* One thread is one lane, so a 1D zeros, zeros_like or full is
+         * just its fill value: no buffer, no per-element stores. */
+        if (intrinsic_id != TN_TLI_ZEROS_LIKE &&
+            l_fill_args(L, call_idx, intrinsic_id))
+            return BIR_VAL_NONE;
+        int isf = l_tile_is_float(L, call_idx);
+        uint32_t et = isf ? L->t_f32 : L->t_i32;
+        if (intrinsic_id == TN_TLI_FULL) return l_fill_val(L, call_idx, et);
+        return isf ? BIR_MAKE_CONST(bir_const_float(L->bir, L->t_f32, 0.0))
+                   : l_const_i32(L, 0);
+    }
 
     default: {
         /* Everything else is not yet lowered. The diagnostic includes
@@ -961,10 +1030,12 @@ static int l_tile(tn_lower_t *L, uint32_t node, int *out){
             for (int i=0;i<rows;i++) t->elem[i]=l_const_i32(L,i);
             *out=ti; return 0;
         }
-        if (id==TN_TLI_ZEROS || id==TN_TLI_ZEROS_LIKE){
+        if (id==TN_TLI_ZEROS || id==TN_TLI_ZEROS_LIKE || id==TN_TLI_FULL){
             /* Accumulators are scratch-backed so they survive a K-loop:
-             * alloca the buffer, store the element addresses, init to 0. */
-            int ti=l_tile_alloc(L); if(ti<0)return -1; tn_tile_t*t=&L->tile_pool[ti];
+             * alloca the buffer, store the element addresses, init to 0
+             * (or to the fill value for tl.full). */
+            if (id!=TN_TLI_ZEROS_LIKE && l_fill_args(L,node,id)) return -1;
+             int ti=l_tile_alloc(L); if(ti<0)return -1; tn_tile_t*t=&L->tile_pool[ti];
             t->rank=2; t->d0=rows; t->d1=cols; t->mem=1;
             int isf=l_tile_is_float(L,node);
             uint32_t et=isf?L->t_f32:L->t_i32, ept=isf?L->t_ptr_f32:L->t_ptr_i32;
@@ -973,6 +1044,12 @@ static int l_tile(tn_lower_t *L, uint32_t node, int *out){
             uint32_t base=l_emit(L,BIR_ALLOCA,apt,0);
             uint32_t z = isf ? BIR_MAKE_CONST(bir_const_float(L->bir,L->t_f32,0.0))
                              : l_const_i32(L,0);
+
+            if (id==TN_TLI_FULL){
+                z=l_fill_val(L,node,et);
+                if (z==BIR_VAL_NONE) return -1;
+            }
+
             for (int i=0;i<rows*cols;i++){
                 uint32_t gep=l_emit(L,BIR_GEP,ept,0); l_op(L,gep,base); l_op(L,gep,l_const_i32(L,i));
                 uint32_t st=l_emit(L,BIR_STORE,L->t_void,0); l_op(L,st,z); l_op(L,st,gep);
@@ -1193,6 +1270,12 @@ static void l_for(tn_lower_t *L, uint32_t node_idx)
     else if (nargs == 2){ start=l_expr(L,l_kid(L,iter,1)); stop=l_expr(L,l_kid(L,iter,2)); step=l_const_i32(L,1); }
     else { start=l_expr(L,l_kid(L,iter,1)); stop=l_expr(L,l_kid(L,iter,2)); step=l_expr(L,l_kid(L,iter,3)); }
     if (start==BIR_VAL_NONE||stop==BIR_VAL_NONE||step==BIR_VAL_NONE) return;
+    const be_desc_t *be = be_active();
+    if (be != NULL && strcmp(be->name, "tensix") == 0) {
+        l_err(L, 541, l_tok(L, node_idx),
+              "the Tensix SFPU path cannot express a for loop");
+        return;
+    }
 
     /* Counter is a real phi (no alloca), so mem2reg cannot fold it; the
      * backend's phi edge-copies carry start in on the preheader edge and
@@ -1219,6 +1302,7 @@ static void l_for(tn_lower_t *L, uint32_t node_idx)
     uint32_t brh = l_emit(L, BIR_BR, L->t_void, 0); l_op(L,brh,head);       /* back-edge */
 
     uint32_t exitb = l_new_block(L, "for.exit"); l_op(L, brc, exitb);                   /* [2]=false */
+    l_op(L, brc, exitb);
     L->cur_block = exitb;
 }
 
